@@ -1,0 +1,31 @@
+# shared-clipboard 配置示例。
+# 生产环境请复制到 /etc/shared-clipboard/config.yaml 并设置权限 0600。
+
+# 只监听回环地址，由 Nginx 反代 /clip/ 到这里（不剥前缀）。
+listen: 127.0.0.1:8080
+
+# 数据目录：meta.db（SQLite）与 blobs/（原文件、缩略图），均为明文存储。
+data_dir: ./data
+
+# key 白名单（必填，为空拒绝启动）。
+# 推荐填摘要：  printf '%s' '你的key' | shared-clipboard hash-key
+# 也可直接写明文（启动时即哈希，不推荐，且会输出一条告警）。
+# 下面的 demo-key 仅用于本地试跑，部署前务必替换。
+keys:
+  - demo-key
+  # - sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+limits:
+  text_max_bytes: 10240          # 文本 10 KB（UTF-8 字节）
+  file_max_bytes: 5242880        # 图片/文件 5 MB
+  max_items: 100                 # 每空间最多 100 条
+  max_space_bytes: 209715200     # 每空间累计 200 MB
+  max_image_pixels: 50000000     # 超过则不生成缩略图，按普通文件保存
+  global_max_bytes: 0            # 全部空间合计兜底上限，0 表示不启用
+
+rate_limit:
+  auth_fail_max: 5               # 窗口内鉴权失败达到该次数则冷却
+  auth_fail_window_seconds: 60
+  cooldown_seconds: 300          # 冷却期内该 IP 一律返回 429
+  requests_per_minute: 240       # 每 IP 每分钟业务请求上限（缩略图也计入）
+  uploads_per_minute: 20         # 每 IP 每分钟发布/上传上限

@@ -1,0 +1,131 @@
+// Package config 负责加载 YAML 配置并解析 key 白名单。
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Limits struct {
+	TextMaxBytes   int   `yaml:"text_max_bytes"`
+	FileMaxBytes   int64 `yaml:"file_max_bytes"`
+	MaxItems       int   `yaml:"max_items"`
+	MaxSpaceBytes  int64 `yaml:"max_space_bytes"`
+	MaxImagePixels int64 `yaml:"max_image_pixels"`
+	// GlobalMaxBytes 为全部空间合计的兜底上限，0 表示不启用。
+	GlobalMaxBytes int64 `yaml:"global_max_bytes"`
+}
+
+type RateLimit struct {
+	AuthFailMax     int `yaml:"auth_fail_max"`
+	AuthFailWindowS int `yaml:"auth_fail_window_seconds"`
+	CooldownS       int `yaml:"cooldown_seconds"`
+	RequestsPerMin  int `yaml:"requests_per_minute"`
+	UploadsPerMin   int `yaml:"uploads_per_minute"`
+}
+
+type Config struct {
+	Listen    string    `yaml:"listen"`
+	DataDir   string    `yaml:"data_dir"`
+	Keys      []string  `yaml:"keys"`
+	Limits    Limits    `yaml:"limits"`
+	RateLimit RateLimit `yaml:"rate_limit"`
+
+	// KeyHashes 为解析后的白名单 SHA-256 摘要。
+	KeyHashes [][32]byte `yaml:"-"`
+	// PlaintextKeys 为配置中以明文填写的 key 数量（用于启动时告警）。
+	PlaintextKeys int `yaml:"-"`
+}
+
+func Default() Config {
+	return Config{
+		Listen:  "127.0.0.1:8080",
+		DataDir: "./data",
+		Limits: Limits{
+			TextMaxBytes:   10 * 1024,
+			FileMaxBytes:   5 * 1024 * 1024,
+			MaxItems:       100,
+			MaxSpaceBytes:  200 * 1024 * 1024,
+			MaxImagePixels: 50_000_000,
+		},
+		RateLimit: RateLimit{
+			AuthFailMax:     5,
+			AuthFailWindowS: 60,
+			CooldownS:       300,
+			RequestsPerMin:  240,
+			UploadsPerMin:   20,
+		},
+	}
+}
+
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取配置文件: %w", err)
+	}
+	cfg := Default()
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("解析配置文件: %w", err)
+	}
+	if err := cfg.Finalize(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// Finalize 校验配置并解析白名单。白名单为空时拒绝启动。
+func (c *Config) Finalize() error {
+	if c.Listen == "" {
+		return errors.New("listen 不能为空")
+	}
+	if c.DataDir == "" {
+		return errors.New("data_dir 不能为空")
+	}
+	if c.Limits.TextMaxBytes <= 0 || c.Limits.FileMaxBytes <= 0 || c.Limits.MaxItems <= 0 || c.Limits.MaxSpaceBytes <= 0 {
+		return errors.New("limits 中的上限必须为正数")
+	}
+	hashes, plain, err := ParseKeys(c.Keys)
+	if err != nil {
+		return err
+	}
+	if len(hashes) == 0 {
+		return errors.New("白名单 keys 为空，拒绝启动（请先配置至少一个 key）")
+	}
+	c.KeyHashes = hashes
+	c.PlaintextKeys = plain
+	return nil
+}
+
+// ParseKeys 解析白名单条目：`sha256:<64 位十六进制>` 或明文（启动时即哈希）。
+func ParseKeys(entries []string) ([][32]byte, int, error) {
+	seen := map[[32]byte]bool{}
+	var out [][32]byte
+	plain := 0
+	for i, e := range entries {
+		if e == "" {
+			return nil, 0, fmt.Errorf("keys[%d] 为空字符串", i)
+		}
+		var h [32]byte
+		if strings.HasPrefix(e, "sha256:") {
+			b, err := hex.DecodeString(strings.ToLower(strings.TrimPrefix(e, "sha256:")))
+			if err != nil || len(b) != 32 {
+				return nil, 0, fmt.Errorf("keys[%d] 的 sha256 摘要格式不正确（需要 64 位十六进制）", i)
+			}
+			copy(h[:], b)
+		} else {
+			h = sha256.Sum256([]byte(e))
+			plain++
+		}
+		if !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out, plain, nil
+}

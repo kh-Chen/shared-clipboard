@@ -1,0 +1,21 @@
+[Unit]
+Description=Shared Clipboard
+After=network.target
+
+[Service]
+User=clipboard
+Group=clipboard
+ExecStart=/usr/local/bin/shared-clipboard serve -config /etc/shared-clipboard/config.yaml
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/shared-clipboard
+StateDirectory=shared-clipboard
+StateDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
