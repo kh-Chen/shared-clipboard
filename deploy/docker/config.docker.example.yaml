@@ -1,0 +1,22 @@
+# Docker 部署用配置示例：复制为仓库根目录的 ./config.yaml（docker-compose.yml 会只读挂载到容器）。
+#   cp deploy/docker/config.docker.example.yaml config.yaml && chmod 600 config.yaml
+
+# 容器内必须监听 0.0.0.0（端口映射由 compose 限定在宿主机 127.0.0.1）。
+listen: 0.0.0.0:8080
+
+# 容器内数据目录，对应宿主机 ./data（SQLite + blobs，明文存储）。
+data_dir: /data
+
+# 宿主机 Nginx 经 Docker 网桥访问容器，源地址不是回环，需要信任 compose 里
+# 固定的网桥网段，才会采信 Nginx 传来的 X-Real-IP（否则所有人共用一个限流桶）。
+# 要与 docker-compose.yml 中 networks.default.ipam 的 subnet 保持一致。
+trusted_proxies:
+  - 172.31.250.0/24
+
+# key 白名单（必填）。下面的 demo-key 仅用于本地试跑，部署前务必替换为 sha256 摘要：
+#   docker run --rm shared-clipboard hash-key '你的key'
+keys:
+  - demo-key
+  # - sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+# 其余 limits / rate_limit 项见根目录 config.example.yaml，不写则用默认值。

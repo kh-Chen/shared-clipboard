@@ -111,6 +111,54 @@ location /clip/ {
 - 改挂载路径需要同时改 `web/vite.config.ts` 的 `base`、Go 里的 `server.Prefix`、Nginx `location`。
 - HTTP 请求请在站点层面 301 到 HTTPS（本服务不直接对公网提供 TLS）。
 
+## Docker 部署
+
+镜像为多阶段构建（Node 构建前端 → Go 静态二进制 → `gcr.io/distroless/static-debian12:nonroot`），无 shell、含 CA 证书与时区库，压缩后约 5 MB（本地显示约 21 MB 磁盘占用）。容器内监听 `0.0.0.0:8080`，数据目录 `/data`，配置 `/etc/shared-clipboard/config.yaml`。
+
+### 最短步骤（docker compose）
+
+```bash
+git clone https://github.com/kh-Chen/shared-clipboard && cd shared-clipboard
+cp deploy/docker/config.docker.example.yaml config.yaml && chmod 600 config.yaml   # 编辑：把 keys 换成自己的 sha256 摘要
+mkdir -p data                                                                       # 先建好，避免被 Docker 以 root 创建
+docker compose up -d --build
+curl http://127.0.0.1:8080/clip/api/healthz                                         # {"status":"ok"}
+```
+
+生成 key 摘要（不用装 Go）：`docker run --rm shared-clipboard hash-key '你的key'`，把输出的 `sha256:...` 填进 `config.yaml` 的 `keys`。改完配置后 `docker compose restart`。
+
+常用命令：`docker compose logs -f`、`docker compose pull/build` 后 `docker compose up -d` 升级、`docker compose down` 停止（数据保留在 `./data`）。
+
+### 配置如何进容器
+
+- 配置文件：`docker-compose.yml` 把宿主机 `./config.yaml` 只读挂载到 `/etc/shared-clipboard/config.yaml`。示例见 `deploy/docker/config.docker.example.yaml`（白名单 `keys`、`limits`、`rate_limit` 与根目录 `config.example.yaml` 一致）。`config.yaml` 已在 `.gitignore`，不会被提交。
+- 本项目没有环境变量形式的配置项，白名单只能写在配置文件里。可选的环境变量只有 compose 层面的：`TZ`（日志时区，默认 `Asia/Shanghai`）、`PUID`/`PGID`（容器运行用户，默认 `1000:1000`，需要能写 `./data`；用 `id -u` / `id -g` 查看，可写进同目录 `.env`）、`VERSION`（构建时写入版本号）。
+- 不用 compose 时：
+
+```bash
+docker build -t shared-clipboard .
+docker run -d --name shared-clipboard --restart unless-stopped \
+  --user "$(id -u):$(id -g)" -p 127.0.0.1:8080:8080 \
+  -v "$PWD/data:/data" -v "$PWD/config.yaml:/etc/shared-clipboard/config.yaml:ro" \
+  shared-clipboard
+```
+
+### 数据持久化
+
+`./data` 挂载到容器 `/data`，内容与「数据目录与备份」一节相同（`meta.db`、`blobs/`），备份方式也相同，直接在宿主机备份 `./data` 即可。容器重建/升级不影响数据；数据同样是明文，注意目录权限。
+
+### 与主机 Nginx 配合
+
+compose 默认只把端口发布到宿主机回环（`127.0.0.1:8080:8080`），不占 80/443，也不对局域网/公网直接暴露。`deploy/nginx-clip.conf` **不用改**，`proxy_pass http://127.0.0.1:8080;` 就是指向容器。如需换宿主机端口，改 compose 里 `ports` 左边的数字，同步改 Nginx 的 `proxy_pass` 端口。
+
+### 注意点
+
+- **真实来源 IP**：应用只信任回环地址传来的 `X-Real-IP`。容器里看到的 Nginx 连接来自 Docker 网桥网关（不是回环），所以示例配置里加了 `trusted_proxies: [172.31.250.0/24]`，并在 compose 里固定了同一网段；否则所有访客会共用一个限流桶（一个人输错 key 就会把大家冷却）。网段与现有网络冲突时，`docker-compose.yml` 的 `subnet` 与 `config.yaml` 的 `trusted_proxies` 两处一起改。
+- **`./data` 权限**：容器以 `PUID:PGID` 运行，目录属主必须与之相符，否则启动时报无法创建数据库；用 root 创建过的话执行 `sudo chown -R $(id -u):$(id -g) data`。
+- 容器根文件系统只读、丢弃全部 capability，只有 `/data` 可写。
+- 容器自带健康检查（`shared-clipboard healthcheck` 探测 `/clip/api/healthz`），`docker compose ps` 可见 `healthy`。
+- 示例配置里的 `demo-key` 仅供试跑，上线前务必替换。
+
 ## API 概览
 
 所有业务接口都在 `/clip/api/v1` 下，必须带请求头 `X-Clipboard-Key: <base64url(utf8(key))>`（无填充）。key **不要**放进 URL。
@@ -164,7 +212,8 @@ rsync -a /var/lib/shared-clipboard/blobs/ /backup/blobs/
 cmd/shared-clipboard/   入口：serve / hash-key / version
 internal/config|auth|store|media|device|server|webui
 web/                    Vite + Preact + TS + Tailwind（base: /clip/）
-deploy/                 systemd 单元、Nginx 片段
+deploy/                 systemd 单元、Nginx 片段、Docker 配置示例（deploy/docker）
+Dockerfile, docker-compose.yml   容器化部署
 ```
 
 ## 已知限制（第一版）

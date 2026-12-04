@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
@@ -36,11 +37,16 @@ type Config struct {
 	Keys      []string  `yaml:"keys"`
 	Limits    Limits    `yaml:"limits"`
 	RateLimit RateLimit `yaml:"rate_limit"`
+	// TrustedProxies 为额外受信反代的 IP/CIDR（回环地址始终受信）。
+	// 仅来自这些地址的请求才会采信 X-Real-IP；容器部署时填 Docker 网络网段。
+	TrustedProxies []string `yaml:"trusted_proxies"`
 
 	// KeyHashes 为解析后的白名单 SHA-256 摘要。
 	KeyHashes [][32]byte `yaml:"-"`
 	// PlaintextKeys 为配置中以明文填写的 key 数量（用于启动时告警）。
 	PlaintextKeys int `yaml:"-"`
+	// TrustedNets 为 TrustedProxies 解析后的网段。
+	TrustedNets []*net.IPNet `yaml:"-"`
 }
 
 func Default() Config {
@@ -97,6 +103,11 @@ func (c *Config) Finalize() error {
 	if len(hashes) == 0 {
 		return errors.New("白名单 keys 为空，拒绝启动（请先配置至少一个 key）")
 	}
+	nets, err := ParseTrustedProxies(c.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	c.TrustedNets = nets
 	c.KeyHashes = hashes
 	c.PlaintextKeys = plain
 	return nil
@@ -128,4 +139,29 @@ func ParseKeys(entries []string) ([][32]byte, int, error) {
 		}
 	}
 	return out, plain, nil
+}
+
+// ParseTrustedProxies 解析受信反代列表，每项为 CIDR 或单个 IP。
+func ParseTrustedProxies(entries []string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for i, e := range entries {
+		e = strings.TrimSpace(e)
+		if !strings.Contains(e, "/") {
+			ip := net.ParseIP(e)
+			if ip == nil {
+				return nil, fmt.Errorf("trusted_proxies[%d] 不是合法的 IP 或 CIDR: %q", i, e)
+			}
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			e = fmt.Sprintf("%s/%d", e, bits)
+		}
+		_, n, err := net.ParseCIDR(e)
+		if err != nil {
+			return nil, fmt.Errorf("trusted_proxies[%d] 不是合法的 IP 或 CIDR: %q", i, e)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }

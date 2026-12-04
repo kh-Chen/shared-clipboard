@@ -1,0 +1,30 @@
+services:
+  shared-clipboard:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-docker}
+    image: shared-clipboard:latest
+    container_name: shared-clipboard
+    restart: unless-stopped
+    # 以宿主机当前用户运行，保证 ./data 可写；可在 .env 中改 PUID/PGID。
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 只绑回环，由宿主机 Nginx 反代到这里；改宿主机端口只需改左边的 8080。
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
+      - ./config.yaml:/etc/shared-clipboard/config.yaml:ro
+    networks: [default]
+
+networks:
+  default:
+    ipam:
+      config:
+        # 固定网段，对应 config.yaml 的 trusted_proxies；与现有网络冲突时两处一起改。
+        - subnet: 172.31.250.0/24

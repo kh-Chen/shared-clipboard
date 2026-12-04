@@ -503,11 +503,34 @@ func TestSpoofedRealIPIgnoredFromNonLoopback(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "203.0.113.5:1234"
 	r.Header.Set("X-Real-IP", "1.1.1.1")
-	if got := clientIP(r); got != "203.0.113.5" {
+	if got := clientIP(r, nil); got != "203.0.113.5" {
 		t.Errorf("非回环来源不应信任 X-Real-IP: %s", got)
 	}
 	r.RemoteAddr = "127.0.0.1:1234"
-	if got := clientIP(r); got != "1.1.1.1" {
+	if got := clientIP(r, nil); got != "1.1.1.1" {
 		t.Errorf("回环来源应信任 X-Real-IP: %s", got)
+	}
+}
+
+func TestTrustedProxyCIDR(t *testing.T) {
+	nets, err := config.ParseTrustedProxies([]string{"172.28.0.0/24", "10.0.0.7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Real-IP", "198.51.100.9")
+	for remote, want := range map[string]string{
+		"172.28.0.1:5555": "198.51.100.9",
+		"10.0.0.7:1":      "198.51.100.9",
+		"172.29.0.1:5555": "172.29.0.1",
+		"10.0.0.8:1":      "10.0.0.8",
+	} {
+		r.RemoteAddr = remote
+		if got := clientIP(r, nets); got != want {
+			t.Errorf("%s => %s, want %s", remote, got, want)
+		}
+	}
+	if _, err := config.ParseTrustedProxies([]string{"nope"}); err == nil {
+		t.Error("非法条目应报错")
 	}
 }

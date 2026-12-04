@@ -138,24 +138,33 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			if sp == "" {
 				sp = "-"
 			}
-			s.logger.Printf("%s %s %d %dB %s space=%s ip=%s", r.Method, r.URL.Path, sw.status, sw.bytes, time.Since(start).Round(time.Millisecond), sp, clientIP(r))
+			s.logger.Printf("%s %s %d %dB %s space=%s ip=%s", r.Method, r.URL.Path, sw.status, sw.bytes, time.Since(start).Round(time.Millisecond), sp, clientIP(r, s.cfg.TrustedNets))
 		}()
 		next.ServeHTTP(sw, r)
 	})
 }
 
-// clientIP 仅在请求来自本机回环（反代）时信任 X-Real-IP，防止伪造头绕过限流。
-func clientIP(r *http.Request) string {
+// clientIP 仅在请求来自本机回环或 trusted_proxies 网段（反代）时信任 X-Real-IP，防止伪造头绕过限流。
+func clientIP(r *http.Request, trusted []*net.IPNet) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || inNets(ip, trusted)) {
 		if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xr) != nil {
 			return xr
 		}
 	}
 	return host
+}
+
+func inNets(ip net.IP, nets []*net.IPNet) bool {
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 type errBody struct {
@@ -186,7 +195,7 @@ type authedHandler func(w http.ResponseWriter, r *http.Request, space, ip string
 
 func (s *Server) authed(h authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ip := clientIP(r)
+		ip := clientIP(r, s.cfg.TrustedNets)
 		if blocked, wait := s.lim.Blocked(ip); blocked {
 			tooMany(w, wait, "鉴权失败次数过多，请稍后再试")
 			return
