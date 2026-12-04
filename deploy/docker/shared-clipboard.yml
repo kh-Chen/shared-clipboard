@@ -1,0 +1,41 @@
+# 家庭服务器（ckh-server）约定的 compose 文件：放到 /docker/compose/yml/shared-clipboard.yml
+#   - 镜像构建上下文：/docker/build/shared-clipboard（git clone 本仓库到该目录）
+#   - 状态/配置：    /docker/appdata/shared-clipboard/{data,config.yaml}
+#   - 宿主端口：     60010（容器内监听 8080，由 config.yaml 的 listen 决定）
+# 用法：
+#   docker compose -f /docker/compose/yml/shared-clipboard.yml up -d --build
+# 改子路径：修改下面的 BASE_PATH（或 export BASE_PATH=/xxx），重新 build；
+# Nginx 的 location 与 proxy_pass 后都要保持同一前缀（不剥前缀）。
+name: shared-clipboard
+
+services:
+  shared-clipboard:
+    build:
+      context: /docker/build/shared-clipboard
+      args:
+        BASE_PATH: ${BASE_PATH:-/clip}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
+        VERSION: ${VERSION:-docker}
+    image: shared-clipboard:latest
+    container_name: shared-clipboard
+    restart: unless-stopped
+    # 与宿主机 chenkh（uid/gid 1000）一致，保证 data 目录可写。
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 宿主 60010 -> 容器 8080；只绑回环，由宿主 Nginx 反代。要让局域网直连，去掉 127.0.0.1:。
+      - "127.0.0.1:60010:8080"
+    volumes:
+      - /docker/appdata/shared-clipboard/data:/data
+      - /docker/appdata/shared-clipboard/config.yaml:/etc/shared-clipboard/config.yaml:ro
+
+networks:
+  default:
+    ipam:
+      config:
+        # 固定网段，须与 config.yaml 的 trusted_proxies 一致；与现有网络冲突时两处一起改。
+        - subnet: 172.31.250.0/24

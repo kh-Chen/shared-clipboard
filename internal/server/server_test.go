@@ -534,3 +534,13 @@ func TestTrustedProxyCIDR(t *testing.T) {
 		t.Error("非法条目应报错")
 	}
 }
+
+func TestNormalizePrefix(t *testing.T) {
+	for in, want := range map[string]string{
+		"/clip": "/clip", "clip": "/clip", "/clip/": "/clip", " /a/b/ ": "/a/b", "/": "", "": "",
+	} {
+		if got := normalizePrefix(in); got != want {
+			t.Errorf("normalizePrefix(%q)=%q, want %q", in, got, want)
+		}
+	}
+}

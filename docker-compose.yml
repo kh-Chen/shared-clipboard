@@ -4,6 +4,9 @@ services:
       context: .
       args:
         VERSION: ${VERSION:-docker}
+        # 对外子路径，构建期确定（前端 base 与服务端前缀）；改了要重新 build。
+        BASE_PATH: ${BASE_PATH:-/clip}
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     image: shared-clipboard:latest
     container_name: shared-clipboard
     restart: unless-stopped

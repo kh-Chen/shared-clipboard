@@ -1,4 +1,4 @@
-// Package server 提供挂载在 /clip 下的 HTTP 路由、中间件与 API。
+// Package server 提供挂载在 Prefix（默认 /clip）下的 HTTP 路由、中间件与 API。
 package server
 
 import (
@@ -21,8 +21,20 @@ import (
 	"github.com/kh-chen/shared-clipboard/internal/store"
 )
 
-// Prefix 是对外路径前缀（有前导斜杠，无尾斜杠）。
-const Prefix = "/clip"
+// Prefix 是对外路径前缀（有前导斜杠，无尾斜杠；空串表示挂在根路径）。
+// 构建时可用 -ldflags "-X github.com/kh-chen/shared-clipboard/internal/server.Prefix=/xxx" 覆盖，
+// 必须与前端构建的 BASE_PATH 一致（Dockerfile 的 BASE_PATH 构建参数会同时设置两者）。
+var Prefix = "/clip"
+
+func init() { Prefix = normalizePrefix(Prefix) }
+
+func normalizePrefix(p string) string {
+	p = strings.Trim(strings.TrimSpace(p), "/")
+	if p == "" {
+		return ""
+	}
+	return "/" + p
+}
 
 const pageCSP = "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
@@ -56,9 +68,11 @@ func New(cfg *config.Config, st *store.Store, static fs.FS, logger *log.Logger) 
 		}),
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+Prefix, func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, Prefix+"/", http.StatusMovedPermanently)
-	})
+	if Prefix != "" {
+		mux.HandleFunc("GET "+Prefix, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, Prefix+"/", http.StatusMovedPermanently)
+		})
+	}
 	mux.HandleFunc("GET "+Prefix+"/api/healthz", s.healthz)
 	v1 := Prefix + "/api/v1"
 	mux.HandleFunc("GET "+v1+"/space", s.authed(s.getSpace))

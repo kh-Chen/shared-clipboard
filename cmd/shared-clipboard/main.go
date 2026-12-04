@@ -29,7 +29,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `用法:
   shared-clipboard serve [-config /etc/shared-clipboard/config.yaml]
   shared-clipboard hash-key [key]     生成白名单摘要（省略 key 时从标准输入读取）
-  shared-clipboard healthcheck [url]  探测 /clip/api/healthz（供容器 HEALTHCHECK 使用）
+  shared-clipboard healthcheck [url]  探测 <前缀>/api/healthz（供容器 HEALTHCHECK 使用）
   shared-clipboard version`)
 	os.Exit(2)
 }
