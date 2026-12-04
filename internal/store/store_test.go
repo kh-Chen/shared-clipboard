@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func open(t *testing.T, lim Limits) *Store {
@@ -171,6 +172,46 @@ func TestOrphanCleanupOnOpen(t *testing.T) {
 	}
 	if _, err := os.Stat(s.BlobPath(it.BlobRelPath)); err != nil {
 		t.Error("正常文件不应被删除")
+	}
+}
+
+func TestSweepTmpAndCheckpoint(t *testing.T) {
+	s := open(t, Limits{MaxItems: 10, MaxSpaceBytes: 1 << 30})
+	old := s.NewTmpPath("")
+	if err := os.WriteFile(old, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	fresh := s.NewTmpPath("")
+	if err := os.WriteFile(fresh, []byte("y"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.SweepTmp(10 * time.Minute)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("过期临时文件应删除")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatal(err)
+	}
+	s.Checkpoint()
+	if _, err := s.Stat("sp"); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(s.blobs, "sp", "orig", "9999")
+	if err := os.MkdirAll(filepath.Dir(orphan), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphan, []byte("z"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SweepOrphans(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("运行中的孤儿文件应被删除")
 	}
 }
 

@@ -19,13 +19,16 @@ keys:
   - demo-key
   # - sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
+# 硬上限（写得更大也会在启动时下调并打一条警告，服务仍会起来）：
+#   text_max_bytes 256KB，file_max_bytes 32MB，max_items 2000，
+#   max_space_bytes 2GB，max_image_pixels 24000000。
 limits:
   text_max_bytes: 10240          # 文本 10 KB（UTF-8 字节）
   file_max_bytes: 5242880        # 图片/文件 5 MB
   max_items: 100                 # 每空间最多 100 条
   max_space_bytes: 209715200     # 每空间累计 200 MB
-  max_image_pixels: 50000000     # 超过则不生成缩略图，按普通文件保存
-  global_max_bytes: 0            # 全部空间合计兜底上限，0 表示不启用
+  max_image_pixels: 20000000     # 超过则不生成缩略图，按普通文件保存（硬上限 24000000）
+  global_max_bytes: 0            # 全部空间合计兜底上限，0 表示不启用。建议按磁盘余量设一个正数
 
 rate_limit:
   auth_fail_max: 5               # 窗口内鉴权失败达到该次数则冷却

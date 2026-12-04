@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/kh-chen/shared-clipboard/internal/config"
 	"github.com/kh-chen/shared-clipboard/internal/store"
@@ -28,6 +30,7 @@ type env struct {
 	ts   *httptest.Server
 	dir  string
 	logs *bytes.Buffer
+	srv  *Server
 }
 
 func newEnv(t *testing.T, mut func(*config.Config)) *env {
@@ -56,7 +59,7 @@ func newEnv(t *testing.T, mut func(*config.Config)) *env {
 	srv := New(&cfg, st, static, log.New(logs, "", 0))
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(func() { ts.Close(); st.Close() })
-	return &env{t: t, ts: ts, dir: cfg.DataDir, logs: logs}
+	return &env{t: t, ts: ts, dir: cfg.DataDir, logs: logs, srv: srv}
 }
 
 func b64(k string) string { return base64.RawURLEncoding.EncodeToString([]byte(k)) }
@@ -532,6 +535,77 @@ func TestTrustedProxyCIDR(t *testing.T) {
 	}
 	if _, err := config.ParseTrustedProxies([]string{"nope"}); err == nil {
 		t.Error("非法条目应报错")
+	}
+}
+
+func TestHealthzQuietBusyAndDB(t *testing.T) {
+	e := newEnv(t, nil)
+	e.logs.Reset()
+	resp, b := e.do("GET", "/clip/api/healthz", "", nil, nil)
+	if resp.StatusCode != 200 || !strings.Contains(string(b), `"ok"`) {
+		t.Fatalf("healthz: %d %s", resp.StatusCode, b)
+	}
+	if e.logs.Len() != 0 {
+		t.Fatalf("healthz 不应写访问日志: %s", e.logs.String())
+	}
+	for i := 0; i < cap(e.srv.reqSem); i++ {
+		e.srv.reqSem <- struct{}{}
+	}
+	resp, b = e.do("GET", v1+"/items", "k1", nil, nil)
+	if resp.StatusCode != 503 || errCode(b) != "BUSY" || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("饱和应 503 BUSY: %d %s", resp.StatusCode, b)
+	}
+	if resp, _ = e.do("GET", "/clip/api/healthz", "", nil, nil); resp.StatusCode != 200 {
+		t.Fatalf("饱和时健康检查仍应 200: %d", resp.StatusCode)
+	}
+	<-e.srv.reqSem
+	if resp, _ = e.do("GET", v1+"/items", "k1", nil, nil); resp.StatusCode != 200 {
+		t.Fatal("释放名额后应恢复")
+	}
+	if err := e.srv.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp, b = e.do("GET", "/clip/api/healthz", "", nil, nil)
+	if resp.StatusCode != 503 || errCode(b) != "UNAVAILABLE" {
+		t.Fatalf("数据库关闭后 healthz: %d %s", resp.StatusCode, b)
+	}
+}
+
+func TestJSONDepthAndSearchCap(t *testing.T) {
+	e := newEnv(t, nil)
+	deep := strings.Repeat("[", 30) + strings.Repeat("]", 30)
+	resp, b := e.do("POST", v1+"/items/text", "k1", strings.NewReader(deep), map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != 400 || errCode(b) != "VALIDATION_ERROR" {
+		t.Fatalf("深层 JSON 应拒绝: %d %s", resp.StatusCode, b)
+	}
+	brackets := strings.Repeat("[", 40)
+	if resp, b = e.postText("k1", brackets); resp.StatusCode != 201 {
+		t.Fatalf("字符串里的括号应允许: %d %s", resp.StatusCode, b)
+	}
+	q := url.QueryEscape(strings.Repeat("测", 201))
+	resp, _ = e.do("GET", v1+"/items?q="+q, "k1", nil, nil)
+	if resp.StatusCode != 400 {
+		t.Fatalf("过长搜索应 400: %d", resp.StatusCode)
+	}
+	e.list("k1", "?q="+url.QueryEscape(strings.Repeat("测", 200)))
+}
+
+func TestUploadBudgetExhausted(t *testing.T) {
+	e := newEnv(t, nil)
+	e.srv.uploadWait = 30 * time.Millisecond
+	e.srv.tmpMu.Lock()
+	e.srv.tmpUsed = e.srv.tmpBudget
+	e.srv.tmpMu.Unlock()
+	start := time.Now()
+	resp, b := e.postFile("k1", "a.bin", []byte{1, 2, 3}, nil)
+	if resp.StatusCode != 429 || errCode(b) != "RATE_LIMITED" {
+		t.Fatalf("预算用尽应 429: %d %s", resp.StatusCode, b)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("应在短等待后拒绝")
+	}
+	if n := countBlobFiles(e.dir); n != 0 {
+		t.Fatalf("被拒绝的上传不应落盘: %d", n)
 	}
 }
 

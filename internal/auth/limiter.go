@@ -19,7 +19,12 @@ type client struct {
 	reqs         []time.Time
 	uploads      []time.Time
 	blockedUntil time.Time
+	seen         time.Time
 }
+
+// maxTrackedClients 限制限流表的条目数。超过时淘汰最久未见的来源（仍在冷却的尽量保留）。
+// 测试可临时调低。
+var maxTrackedClients = 4096
 
 // Limiter 按来源 IP 做鉴权失败冷却、总请求速率与上传频率限制。
 type Limiter struct {
@@ -46,12 +51,49 @@ func Key(ip string) string {
 }
 
 func (l *Limiter) get(k string) *client {
-	c := l.clients[k]
-	if c == nil {
-		c = &client{}
-		l.clients[k] = c
+	now := l.now()
+	if c := l.clients[k]; c != nil {
+		c.seen = now
+		return c
 	}
+	limit := maxTrackedClients
+	if limit < 1 {
+		limit = 1
+	}
+	if len(l.clients) >= limit {
+		l.evictOldestLocked(now)
+	}
+	c := &client{seen: now}
+	l.clients[k] = c
 	return c
+}
+
+// evictOldestLocked 删掉一条跟踪记录。优先删不在冷却期的、最久没有请求的来源。
+func (l *Limiter) evictOldestLocked(now time.Time) {
+	oldestK, found := l.oldestKey(now, true)
+	if !found {
+		oldestK, found = l.oldestKey(now, false)
+	}
+	if found {
+		delete(l.clients, oldestK)
+	}
+}
+
+func (l *Limiter) oldestKey(now time.Time, skipBlocked bool) (string, bool) {
+	var oldestK string
+	var oldest time.Time
+	found := false
+	for k, c := range l.clients {
+		if skipBlocked && now.Before(c.blockedUntil) {
+			continue
+		}
+		if !found || c.seen.Before(oldest) {
+			found = true
+			oldest = c.seen
+			oldestK = k
+		}
+	}
+	return oldestK, found
 }
 
 func prune(ts []time.Time, cutoff time.Time) []time.Time {

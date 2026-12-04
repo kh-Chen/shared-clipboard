@@ -50,6 +50,10 @@ func (s *Server) getSpace(w http.ResponseWriter, r *http.Request, space, ip stri
 func (s *Server) listItems(w http.ResponseWriter, r *http.Request, space, ip string) {
 	qv := r.URL.Query()
 	lq := store.ListQuery{Query: strings.TrimSpace(qv.Get("q"))}
+	if utf8.RuneCountInString(lq.Query) > 200 {
+		writeErr(w, 400, "VALIDATION_ERROR", "搜索关键词过长")
+		return
+	}
 	var err error
 	for _, f := range []struct {
 		name string
@@ -91,14 +95,23 @@ func (s *Server) postText(w http.ResponseWriter, r *http.Request, space, ip stri
 	}
 	max := s.cfg.Limits.TextMaxBytes
 	r.Body = http.MaxBytesReader(w, r.Body, int64(max)+6*1024)
-	var in struct {
-		Text *string `json:"text"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		if isMaxBytes(err) {
 			writeErr(w, 413, "TEXT_TOO_LARGE", "文本超过 "+strconv.Itoa(max/1024)+" KB 上限")
 			return
 		}
+		writeErr(w, 400, "VALIDATION_ERROR", "读取请求体失败")
+		return
+	}
+	if jsonTooDeep(body, 8) {
+		writeErr(w, 400, "VALIDATION_ERROR", "JSON 嵌套过深")
+		return
+	}
+	var in struct {
+		Text *string `json:"text"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
 		writeErr(w, 400, "VALIDATION_ERROR", "请求体不是有效的 JSON")
 		return
 	}
@@ -139,6 +152,10 @@ func (s *Server) postFile(w http.ResponseWriter, r *http.Request, space, ip stri
 	tooLarge := func() {
 		writeErr(w, 413, "FILE_TOO_LARGE", "文件超过 "+strconv.FormatInt(max>>20, 10)+" MB 上限")
 	}
+	if !s.reserveUpload(w, r, max) {
+		return
+	}
+	defer s.releaseUpload(max)
 	if r.ContentLength > max+512*1024 {
 		tooLarge()
 		return
@@ -150,9 +167,10 @@ func (s *Server) postFile(w http.ResponseWriter, r *http.Request, space, ip stri
 		return
 	}
 	var (
-		part *multipart.Part
-		tmp  string
-		size int64
+		part  *multipart.Part
+		tmp   string
+		size  int64
+		parts int
 	)
 	for {
 		p, err := mr.NextPart()
@@ -163,8 +181,15 @@ func (s *Server) postFile(w http.ResponseWriter, r *http.Request, space, ip stri
 			}
 			break
 		}
+		parts++
+		if parts > 16 {
+			p.Close()
+			writeErr(w, 400, "VALIDATION_ERROR", "上传字段过多")
+			return
+		}
 		if p.FormName() != "file" {
-			io.Copy(io.Discard, io.LimitReader(p, 64*1024))
+			_, _ = io.Copy(io.Discard, io.LimitReader(p, 64*1024))
+			p.Close()
 			continue
 		}
 		part = p
@@ -174,20 +199,29 @@ func (s *Server) postFile(w http.ResponseWriter, r *http.Request, space, ip stri
 		writeErr(w, 400, "VALIDATION_ERROR", "缺少 file 字段")
 		return
 	}
+	defer part.Close()
 	tmp = s.store.NewTmpPath("")
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		s.internalErr(w, err)
 		return
 	}
-	size, err = io.Copy(out, io.LimitReader(part, max+1))
-	out.Close()
+	// 只关闭一次。关过之后的 fd 号可能被复用，defer 里再 Close 会误关别的文件。
+	closed := false
 	cleanup := []string{tmp}
 	defer func() {
+		if !closed {
+			out.Close()
+		}
 		for _, p := range cleanup {
 			os.Remove(p)
 		}
 	}()
+	size, err = io.Copy(out, io.LimitReader(part, max+1))
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	closed = true
 	if err != nil {
 		if isMaxBytes(err) {
 			tooLarge()
@@ -241,6 +275,40 @@ func sanitizeFilename(n string) string {
 		return "file"
 	}
 	return n
+}
+
+// jsonTooDeep 拒绝深层嵌套，避免小请求体把解码栈打爆。字符串内的括号不计。
+func jsonTooDeep(b []byte, max int) bool {
+	depth, inStr, esc := 0, false, false
+	for _, c := range b {
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			switch c {
+			case '\\':
+				esc = true
+			case '"':
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+			if depth > max {
+				return true
+			}
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return false
 }
 
 func itemID(w http.ResponseWriter, r *http.Request) (int64, bool) {

@@ -78,12 +78,26 @@ func healthcheck(args []string) {
 	if len(args) > 0 {
 		url = args[0]
 	}
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(url)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
 		fmt.Fprintln(os.Stderr, "healthz 返回", resp.Status)
 		os.Exit(1)
@@ -99,6 +113,9 @@ func serve(args []string) {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		logger.Fatal(err)
+	}
+	for _, w := range cfg.Warnings {
+		logger.Printf("警告: %s", w)
 	}
 	st, err := store.Open(cfg.DataDir, store.Limits{
 		MaxItems: cfg.Limits.MaxItems, MaxSpaceBytes: cfg.Limits.MaxSpaceBytes, GlobalMaxBytes: cfg.Limits.GlobalMaxBytes,
@@ -116,6 +133,7 @@ func serve(args []string) {
 	hs := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srv.Handler(),
+		ErrorLog:          logger,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,

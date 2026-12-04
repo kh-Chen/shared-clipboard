@@ -47,7 +47,19 @@ type Config struct {
 	PlaintextKeys int `yaml:"-"`
 	// TrustedNets 为 TrustedProxies 解析后的网段。
 	TrustedNets []*net.IPNet `yaml:"-"`
+	// Warnings 为 Finalize 时下调超限配置的说明，启动日志会打印。
+	Warnings []string `yaml:"-"`
 }
+
+// 硬上限。配置写得更大也会被压到这里，避免 8GB 家庭机被一次请求或一份笔误配置打满。
+// max_image_pixels 与 media.hardMaxPixels 保持同一数值。
+const (
+	hardTextMaxBytes   = 256 << 10 // 256 KiB
+	hardFileMaxBytes   = 32 << 20  // 32 MiB
+	hardMaxItems       = 2000
+	hardMaxSpaceBytes  = 2 << 30 // 2 GiB
+	hardMaxImagePixels = 24_000_000
+)
 
 func Default() Config {
 	return Config{
@@ -58,7 +70,7 @@ func Default() Config {
 			FileMaxBytes:   5 * 1024 * 1024,
 			MaxItems:       100,
 			MaxSpaceBytes:  200 * 1024 * 1024,
-			MaxImagePixels: 50_000_000,
+			MaxImagePixels: 20_000_000,
 		},
 		RateLimit: RateLimit{
 			AuthFailMax:     5,
@@ -86,7 +98,9 @@ func Load(path string) (*Config, error) {
 }
 
 // Finalize 校验配置并解析白名单。白名单为空时拒绝启动。
+// 超过硬上限的限额会被下调，并记入 Warnings，不拒绝启动。
 func (c *Config) Finalize() error {
+	c.Warnings = nil
 	if c.Listen == "" {
 		return errors.New("listen 不能为空")
 	}
@@ -110,7 +124,22 @@ func (c *Config) Finalize() error {
 	c.TrustedNets = nets
 	c.KeyHashes = hashes
 	c.PlaintextKeys = plain
+	c.clampLimits()
 	return nil
+}
+
+func (c *Config) clampLimits() {
+	clamp := func(name string, cur, max int64, set func(int64)) {
+		if cur > max {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s %d 超过硬上限 %d，已下调", name, cur, max))
+			set(max)
+		}
+	}
+	clamp("text_max_bytes", int64(c.Limits.TextMaxBytes), hardTextMaxBytes, func(n int64) { c.Limits.TextMaxBytes = int(n) })
+	clamp("file_max_bytes", c.Limits.FileMaxBytes, hardFileMaxBytes, func(n int64) { c.Limits.FileMaxBytes = n })
+	clamp("max_items", int64(c.Limits.MaxItems), hardMaxItems, func(n int64) { c.Limits.MaxItems = int(n) })
+	clamp("max_space_bytes", c.Limits.MaxSpaceBytes, hardMaxSpaceBytes, func(n int64) { c.Limits.MaxSpaceBytes = n })
+	clamp("max_image_pixels", c.Limits.MaxImagePixels, hardMaxImagePixels, func(n int64) { c.Limits.MaxImagePixels = n })
 }
 
 // ParseKeys 解析白名单条目：`sha256:<64 位十六进制>` 或明文（启动时即哈希）。
