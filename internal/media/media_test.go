@@ -2,11 +2,13 @@ package media
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -72,6 +74,82 @@ func TestInspectFallbacks(t *testing.T) {
 	r = Inspect(write(t, dir, "noext", []byte{0, 1, 2, 3}), "noext", dir, 50_000_000)
 	if r.Kind != "file" || r.Mime == "" {
 		t.Errorf("noext: %+v", r)
+	}
+}
+
+type boomReader struct{}
+
+func (boomReader) Read([]byte) (int, error) { return 0, errors.New("read past header") }
+
+func TestJPEGOrientationStopsBeforeEntropy(t *testing.T) {
+	exif := []byte("Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00")
+	seg := append([]byte{0xFF, 0xE1, byte((len(exif) + 2) >> 8), byte(len(exif) + 2)}, exif...)
+	data := append([]byte{0xFF, 0xD8}, seg...)
+	r := io.MultiReader(bytes.NewReader(data), boomReader{})
+	if got := readJPEGOrientation(r); got != 6 {
+		t.Fatalf("orientation=%d", got)
+	}
+	r = io.MultiReader(bytes.NewReader([]byte{0xFF, 0xD8, 0xFF, 0xDA}), boomReader{})
+	if got := readJPEGOrientation(r); got != 1 {
+		t.Fatalf("无 EXIF 应在 SOS 处停下并返回 1, got %d", got)
+	}
+}
+
+func TestInspectJPEGOrientationAndGIFFirstFrame(t *testing.T) {
+	dir := t.TempDir()
+	img := image.NewRGBA(image.Rect(0, 0, 8, 4))
+	img.Set(0, 0, color.RGBA{255, 0, 0, 255})
+	var jb bytes.Buffer
+	if err := jpeg.Encode(&jb, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw := jb.Bytes()
+	exif := []byte("Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00")
+	seg := append([]byte{0xFF, 0xE1, byte((len(exif) + 2) >> 8), byte(len(exif) + 2)}, exif...)
+	oriented := append([]byte{0xFF, 0xD8}, append(seg, raw[2:]...)...)
+	r := Inspect(write(t, dir, "turn.jpg", oriented), "turn.jpg", dir, 50_000_000)
+	if r.Kind != "image" || r.Width != 4 || r.Height != 8 {
+		t.Fatalf("EXIF 方向应交换宽高: %+v", r)
+	}
+
+	pal := color.Palette{color.White, color.Black, color.RGBA{255, 0, 0, 255}}
+	g := &gif.GIF{}
+	for i := 0; i < 40; i++ {
+		fr := image.NewPaletted(image.Rect(0, 0, 6, 4), pal)
+		if i == 0 {
+			fr.Set(0, 0, pal[2])
+		}
+		g.Image = append(g.Image, fr)
+		g.Delay = append(g.Delay, 2)
+	}
+	var gb bytes.Buffer
+	if err := gif.EncodeAll(&gb, g); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := gifFirstFrame(bytes.NewReader(gb.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := gif.DecodeAll(bytes.NewReader(frame))
+	if err != nil || len(decoded.Image) != 1 {
+		t.Fatalf("应只保留第一帧: %v %d", err, len(decoded.Image))
+	}
+	r = Inspect(write(t, dir, "anim.gif", gb.Bytes()), "anim.gif", dir, 50_000_000)
+	if r.Kind != "image" || r.ThumbTmpPath == "" || r.Width != 6 || r.Height != 4 {
+		t.Fatalf("多帧 GIF 应降为单帧缩略图: %+v", r)
+	}
+
+	old := maxGIFBuffer
+	maxGIFBuffer = 24
+	t.Cleanup(func() { maxGIFBuffer = old })
+	if _, err := gifFirstFrame(bytes.NewReader(gb.Bytes())); err == nil {
+		t.Fatal("超过暂存上限的 GIF 应失败")
+	}
+}
+
+func TestClampPixels(t *testing.T) {
+	if clampPixels(50_000_000) != hardMaxPixels || clampPixels(1000) != 1000 || clampPixels(0) != 0 || clampPixels(-1) != -1 {
+		t.Fatalf("clamp=%d %d", clampPixels(50_000_000), clampPixels(1000))
 	}
 }
 

@@ -4,7 +4,7 @@
 
 - 后端：Go 单静态二进制（纯 Go SQLite `modernc.org/sqlite`，无需 CGO），前端内嵌（Vite + Preact + TypeScript + Tailwind）。
 - 部署形态：挂在现有域名的子路径（默认 `/clip/`，**构建时可配置**，见下文「自定义子路径」），由 Nginx 反代到本服务（**不剥前缀**）。
-- 限额：文本 ≤ 10 KB；图片/任意文件 ≤ 5 MB；每空间最多 100 条或 200 MB，超出自动淘汰最旧条目（并同步删除磁盘文件）。
+- 限额：文本 ≤ 10 KB；图片/任意文件 ≤ 5 MB；每空间最多 100 条或 200 MB，超出自动淘汰最旧条目（并同步删除磁盘文件）。超过 2000 万像素的图片仍会保存，但当作普通文件，不生成缩略图。
 - 鉴权：服务端 key 白名单 + 来源 IP 失败限流；浏览器端 key 只存在页面内存，刷新即清除。
 
 ## 一分钟本地跑通
@@ -198,7 +198,8 @@ compose 默认只把端口发布到宿主机回环（`127.0.0.1:8080:8080`），
 - **真实来源 IP**：应用只信任回环地址传来的 `X-Real-IP`。容器里看到的 Nginx 连接来自 Docker 网桥网关（不是回环），所以示例配置里加了 `trusted_proxies: [172.31.250.0/24]`，并在 compose 里固定了同一网段；否则所有访客会共用一个限流桶（一个人输错 key 就会把大家冷却）。网段与现有网络冲突时，`docker-compose.yml` 的 `subnet` 与 `config.yaml` 的 `trusted_proxies` 两处一起改。
 - **`./data` 权限**：容器以 `PUID:PGID` 运行，目录属主必须与之相符，否则启动时报无法创建数据库；用 root 创建过的话执行 `sudo chown -R $(id -u):$(id -g) data`。
 - 容器根文件系统只读、丢弃全部 capability，只有 `/data` 可写。
-- 容器自带健康检查（`shared-clipboard healthcheck` 探测 `<BASE_PATH>/api/healthz`），`docker compose ps` 可见 `healthy`。
+- 容器自带健康检查（`shared-clipboard healthcheck` 探测 `<BASE_PATH>/api/healthz`，会确认数据库还能响应），`docker compose ps` 可见 `healthy`。间隔 60 秒，避免在小内存机器上频繁拉起整个二进制。
+- **内存**：compose 把容器限制在 512MB，且 `memswap_limit` 与之一致，容器不会再额外占用宿主机 swap。进程内 `GOMEMLIMIT=384MiB`，把余量留给健康检查进程和非堆内存。超过上限时容器会被杀掉并按 `restart` 拉起，而不是把整机打进 swap。日志驱动限制为 10MB×3 个文件。systemd 单元同样设了 `MemoryMax=512M`。
 - 示例配置里的 `demo-key` 仅供试跑，上线前务必替换。
 
 ## API 概览
@@ -207,7 +208,7 @@ compose 默认只把端口发布到宿主机回环（`127.0.0.1:8080:8080`），
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /clip/api/healthz` | 健康检查，无需鉴权 |
+| `GET /clip/api/healthz` | 健康检查，无需鉴权；数据库不可用时返回 503 |
 | `GET /clip/api/v1/space` | 校验 key，返回限额与 `item_count` / `used_bytes` / `revision` |
 | `GET /clip/api/v1/items?limit&before_id&since_id&q` | 列表、翻页、增量轮询、搜索 |
 | `POST /clip/api/v1/items/text` | `{"text": "..."}`，UTF-8 ≤ 10240 字节 |
@@ -217,14 +218,14 @@ compose 默认只把端口发布到宿主机回环（`127.0.0.1:8080:8080`），
 | `DELETE /clip/api/v1/items/{id}` | 删除单条 |
 | `DELETE /clip/api/v1/items?confirm=true` | 清空当前空间 |
 
-错误统一为 `{"error":{"code","message"}}`，常见 code：`INVALID_KEY`(401)、`RATE_LIMITED`(429)、`TEXT_TOO_LARGE`/`FILE_TOO_LARGE`(413)、`VALIDATION_ERROR`(400)、`NOT_FOUND`(404)、`STORAGE_FULL`(507)。
+错误统一为 `{"error":{"code","message"}}`，常见 code：`INVALID_KEY`(401)、`RATE_LIMITED`(429)、`TEXT_TOO_LARGE`/`FILE_TOO_LARGE`(413)、`VALIDATION_ERROR`(400)、`NOT_FOUND`(404)、`STORAGE_FULL`(507)、`BUSY`(503，同时处理的请求已满)、`UNAVAILABLE`(503，数据库不可用)。
 
 ## 安全与隐私说明
 
 - **服务端明文存储**：第一版不做静态加密，`meta.db` 与 `blobs/` 中的文本和文件均为明文，能读取该目录的人（root 或服务账户）可直接看到内容。请勿长期留存银行卡密码、私钥等高敏信息，用完及时删除或清空。
 - 传输加密依赖 Nginx 的 HTTPS；key 通过请求头传输，不进入 URL。
 - 应用日志只记录方法、路径、状态码、字节数、耗时、`space` 前 8 位和来源 IP，不含 key、查询串、文本正文。
-- 用户内容一律按不可信数据处理：文本以纯文本渲染；下载强制 `attachment` + `nosniff` + `Content-Security-Policy: default-src 'none'; sandbox`；`.html`/`.svg` 等一律按普通文件处理；图片解码前先检查像素上限（默认 5000 万像素，单边 ≤ 16384），超限或损坏的图片降级为普通文件。
+- 用户内容一律按不可信数据处理：文本以纯文本渲染；下载强制 `attachment` + `nosniff` + `Content-Security-Policy: default-src 'none'; sandbox`；`.html`/`.svg` 等一律按普通文件处理；图片解码前先检查像素上限（默认 2000 万像素，配置最高 2400 万，单边 ≤ 16384），超限或损坏的图片降级为普通文件。JSON 嵌套超过 8 层、搜索词超过 200 个字符会直接拒绝。
 - 页面带 CSP（`script-src 'self'`、`frame-ancestors 'none'` 等），不引入任何第三方脚本或统计。
 - 浏览器端 key 只保存在 JS 内存；不写 `localStorage` / `sessionStorage` / `IndexedDB` / Cookie / Cache API / URL。
 
@@ -262,6 +263,6 @@ Dockerfile, docker-compose.yml   容器化部署（BASE_PATH / GOPROXY 构建参
 
 - 白名单需重启生效，无热加载、无在线管理。
 - 无 WebSocket/SSE，同步延迟最长约 15 秒；无断点续传/分片。
-- 缩略图生成会把图片解码进内存（5000 万像素约 200 MB 瞬时内存），小内存机器可调低 `limits.max_image_pixels`。
+- 缩略图仍会把**一张**图片完整解码进内存（默认最多 2000 万像素；24MP 的 PNG 大约 96MB）。全进程同时只解码一张。JPEG 不再整文件读入内存，GIF 只解第一帧。再往上是容器 512MB 上限。
 - 搜索使用 SQLite `LIKE`（ASCII 不区分大小写，中文按字面匹配）。
 - 只做了 Chromium 的自动化浏览器验证；Firefox / Safari / iOS / Android 真机未实测。

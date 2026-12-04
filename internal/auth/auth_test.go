@@ -93,6 +93,35 @@ func TestLimiterWindowsAndRates(t *testing.T) {
 	l.Sweep()
 }
 
+func TestLimiterCapsClients(t *testing.T) {
+	old := maxTrackedClients
+	maxTrackedClients = 3
+	t.Cleanup(func() { maxTrackedClients = old })
+	now := time.Unix(2000, 0)
+	l := NewLimiter(LimiterConfig{AuthFailMax: 5, AuthFailWindow: time.Minute, Cooldown: time.Minute, RequestsPerMin: 10, UploadsPerMin: 10})
+	l.now = func() time.Time { return now }
+	for _, ip := range []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"} {
+		if !l.AllowRequest(ip) {
+			t.Fatal(ip)
+		}
+		now = now.Add(time.Second)
+	}
+	if !l.AllowRequest("4.4.4.4") {
+		t.Fatal("达到上限时应淘汰最旧来源而不是拒绝新来源")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.clients) != 3 {
+		t.Fatalf("tracked=%d", len(l.clients))
+	}
+	if _, ok := l.clients[Key("1.1.1.1")]; ok {
+		t.Fatal("最久未见的来源应被淘汰")
+	}
+	if _, ok := l.clients[Key("4.4.4.4")]; !ok {
+		t.Fatal("新来源应被跟踪")
+	}
+}
+
 func TestKeyIPv6(t *testing.T) {
 	if Key("2001:db8::1") != Key("2001:db8::2") {
 		t.Error("同 /64 应聚合")

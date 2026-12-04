@@ -24,8 +24,20 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    # 512MB 且不再额外占用宿主机 swap；Go 在 384MB 处加紧 GC。
+    # 健康检查进程也算在这个限额里。内核不支持 swap 限额时，删掉 memswap_limit。
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      GOMEMLIMIT: 384MiB
     ports:
       # 宿主 60010 -> 容器 8080；只绑回环，由宿主 Nginx 反代。要让局域网直连，去掉 127.0.0.1:。
       - "127.0.0.1:60010:8080"

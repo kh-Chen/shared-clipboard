@@ -2,8 +2,10 @@
 package media
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"image"
 	"image/color"
 	stddraw "image/draw"
@@ -24,7 +26,16 @@ import (
 const (
 	ThumbMaxEdge = 320
 	maxSide      = 16384
+	// hardMaxPixels 是单张图片允许解码的像素硬上限（约 24MP）。
+	// PNG/GIF 解码后约为宽×高×4 字节；24MP 约 96MB，且全局同时只解码一张。
+	// 与 config 包的硬上限保持同一数值。
+	hardMaxPixels = 24_000_000
 )
+
+// maxGIFBuffer 限制为抽出首帧而暂存的压缩字节。测试可临时调低。
+var maxGIFBuffer = 32 << 20
+
+var errGIF = errors.New("gif")
 
 type Result struct {
 	Kind         string // image | file
@@ -34,12 +45,22 @@ type Result struct {
 	ThumbTmpPath string
 }
 
-var sem = make(chan struct{}, 2)
+// sem 保证全进程同时只有一张图在解码，避免两张大图把家庭机顶进 swap。
+var sem = make(chan struct{}, 1)
 
 var safeImageMimes = map[string]bool{"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true}
 
+// clampPixels 把调用方传入的像素上限压到硬上限以内。0 或负数保持原样（表示不生成缩略图）。
+func clampPixels(n int64) int64 {
+	if n > hardMaxPixels {
+		return hardMaxPixels
+	}
+	return n
+}
+
 // Inspect 判断 path 指向的文件是图片还是通用文件；图片会在 tmpDir 下生成缩略图。
 // 无法解码或超出像素上限的图片降级为 file。
+// JPEG 只顺序扫描 EXIF 段，不把整文件读进内存；GIF 只解码第一帧。
 func Inspect(path, filename, tmpDir string, maxPixels int64) Result {
 	f, err := os.Open(path)
 	if err != nil {
@@ -61,6 +82,7 @@ func Inspect(path, filename, tmpDir string, maxPixels int64) Result {
 		return res
 	}
 	cfg, _, err := image.DecodeConfig(f)
+	maxPixels = clampPixels(maxPixels)
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxSide || cfg.Height > maxSide ||
 		int64(cfg.Width)*int64(cfg.Height) > maxPixels {
 		return res
@@ -69,24 +91,39 @@ func Inspect(path, filename, tmpDir string, maxPixels int64) Result {
 	sem <- struct{}{}
 	defer func() { <-sem }()
 
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return res
-	}
-	var src io.Reader = f
+	var src io.Reader
 	orient := 1
-	if sniffed == "image/jpeg" {
-		all, err := io.ReadAll(f)
+	switch sniffed {
+	case "image/jpeg":
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return res
+		}
+		orient = readJPEGOrientation(f)
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return res
+		}
+		src = f
+	case "image/gif":
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return res
+		}
+		frame, err := gifFirstFrame(f)
 		if err != nil {
 			return res
 		}
-		orient = jpegOrientation(all)
-		src = bytes.NewReader(all)
+		src = bytes.NewReader(frame)
+	default:
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return res
+		}
+		src = f
 	}
 	img, _, err := image.Decode(src)
 	if err != nil {
 		return res
 	}
 	thumb := orientImage(makeThumb(img), orient)
+	img = nil
 	out, err := os.CreateTemp(tmpDir, "thumb-*.jpg")
 	if err != nil {
 		return res
@@ -103,6 +140,152 @@ func Inspect(path, filename, tmpDir string, maxPixels int64) Result {
 		w, h = h, w
 	}
 	return Result{Kind: "image", Mime: sniffed, Width: w, Height: h, ThumbTmpPath: out.Name()}
+}
+
+// readJPEGOrientation 顺序读取标记段，读到 EXIF Orientation 或扫描数据（SOS）即停。
+// 不缓冲压缩图像数据。失败或没有方向信息时返回 1。
+func readJPEGOrientation(r io.Reader) int {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil || hdr[0] != 0xFF || hdr[1] != 0xD8 {
+		return 1
+	}
+	var one [1]byte
+	var ln [2]byte
+	for i := 0; i < 100000; i++ {
+		if _, err := io.ReadFull(r, one[:]); err != nil || one[0] != 0xFF {
+			return 1
+		}
+		marker := byte(0xFF)
+		for marker == 0xFF {
+			if _, err := io.ReadFull(r, one[:]); err != nil {
+				return 1
+			}
+			marker = one[0]
+		}
+		if marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+			continue
+		}
+		if marker == 0xDA || marker == 0xD9 {
+			return 1
+		}
+		if _, err := io.ReadFull(r, ln[:]); err != nil {
+			return 1
+		}
+		segLen := int(binary.BigEndian.Uint16(ln[:]))
+		if segLen < 2 {
+			return 1
+		}
+		payload := segLen - 2
+		if marker == 0xE1 && payload >= 14 {
+			buf := make([]byte, payload)
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return 1
+			}
+			if string(buf[:6]) == "Exif\x00\x00" {
+				return tiffOrientation(buf[6:])
+			}
+			continue
+		}
+		if _, err := io.CopyN(io.Discard, r, int64(payload)); err != nil {
+			return 1
+		}
+	}
+	return 1
+}
+
+// gifFirstFrame 读出第一帧并补上结尾标记，避免 gif.Decode 把后续帧全部展开进内存。
+func gifFirstFrame(r io.Reader) ([]byte, error) {
+	br := bufio.NewReaderSize(r, 32*1024)
+	var out bytes.Buffer
+	read := func(n int) ([]byte, error) {
+		if n < 0 || out.Len()+n > maxGIFBuffer {
+			return nil, errGIF
+		}
+		b := make([]byte, n)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return nil, err
+		}
+		if _, err := out.Write(b); err != nil {
+			return nil, err
+		}
+		return b, nil
+	}
+	skipBlocks := func() error {
+		for {
+			nbuf, err := read(1)
+			if err != nil {
+				return err
+			}
+			n := int(nbuf[0])
+			if n == 0 {
+				return nil
+			}
+			if _, err := read(n); err != nil {
+				return err
+			}
+		}
+	}
+	magic, err := read(6)
+	if err != nil {
+		return nil, err
+	}
+	if string(magic) != "GIF87a" && string(magic) != "GIF89a" {
+		return nil, errGIF
+	}
+	lsd, err := read(7)
+	if err != nil {
+		return nil, err
+	}
+	if lsd[4]&0x80 != 0 {
+		if _, err := read(3 << (int(lsd[4]&7) + 1)); err != nil {
+			return nil, err
+		}
+	}
+	exts := 0
+	for {
+		b, err := read(1)
+		if err != nil {
+			return nil, err
+		}
+		switch b[0] {
+		case 0x3B:
+			return nil, errGIF
+		case 0x21:
+			exts++
+			if exts > 64 {
+				return nil, errGIF
+			}
+			if _, err := read(1); err != nil {
+				return nil, err
+			}
+			if err := skipBlocks(); err != nil {
+				return nil, err
+			}
+		case 0x2C:
+			desc, err := read(9)
+			if err != nil {
+				return nil, err
+			}
+			if desc[8]&0x80 != 0 {
+				if _, err := read(3 << (int(desc[8]&7) + 1)); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := read(1); err != nil {
+				return nil, err
+			}
+			if err := skipBlocks(); err != nil {
+				return nil, err
+			}
+			if out.Len()+1 > maxGIFBuffer {
+				return nil, errGIF
+			}
+			out.WriteByte(0x3B)
+			return out.Bytes(), nil
+		default:
+			return nil, errGIF
+		}
+	}
 }
 
 func stripParams(m string) string {

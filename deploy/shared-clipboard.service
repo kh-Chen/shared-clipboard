@@ -8,6 +8,10 @@ Group=clipboard
 ExecStart=/usr/local/bin/shared-clipboard serve -config /etc/shared-clipboard/config.yaml
 Restart=on-failure
 RestartSec=3s
+# 内存超过 512MB 由 cgroup 杀掉并重启，避免把宿主机继续打进 swap。
+# Go 在 384MB 处加紧回收。不设 MemorySwapMax，以免旧版 systemd 把 0 理解成完全不能分配内存。
+MemoryMax=512M
+Environment=GOMEMLIMIT=384MiB
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

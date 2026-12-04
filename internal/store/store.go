@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -115,12 +116,16 @@ func Open(dataDir string, lim Limits) (*Store, error) {
 	if err := os.MkdirAll(s.tmp, 0o700); err != nil {
 		return nil, err
 	}
-	dsn := "file:" + filepath.Join(dataDir, "meta.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	// cache_size(-1024) = 每连接约 1MB 页缓存。wal_autocheckpoint(200) 约 800KB 就尝试回写，避免 WAL 无限涨。
+	dsn := "file:" + filepath.Join(dataDir, "meta.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-1024)&_pragma=wal_autocheckpoint(200)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(8)
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(2 * time.Minute)
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("初始化数据库: %w", err)
@@ -134,6 +139,45 @@ func Open(dataDir string, lim Limits) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Ping 用短查询确认数据库还能响应。供健康检查使用。
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+// Checkpoint 尝试把 WAL 被动回写，失败忽略（不阻塞请求）。
+func (s *Store) Checkpoint() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var busy, logN, ckpt int
+	_ = s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logN, &ckpt)
+}
+
+// SweepTmp 删除超过 maxAge 仍留在 tmp/ 的文件。上传请求的读超时是 2 分钟，10 分钟以上视为泄漏。
+func (s *Store) SweepTmp(maxAge time.Duration) {
+	ents, err := os.ReadDir(s.tmp)
+	if err != nil {
+		return
+	}
+	cutoff := s.now().Add(-maxAge)
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(s.tmp, e.Name()))
+		}
+	}
+}
+
+// SweepOrphans 在写锁下清理不被数据库引用的 blobs。与正在提交的写入互斥，不会删掉刚放入、尚未提交的文件。
+func (s *Store) SweepOrphans() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.cleanOrphans()
+}
 
 // NewTmpPath 返回 tmp/ 下的唯一临时文件路径。
 func (s *Store) NewTmpPath(suffix string) string {
@@ -151,23 +195,25 @@ func (s *Store) cleanOrphans() error {
 	if err != nil {
 		return err
 	}
-	for rows.Next() {
-		var b, t sql.NullString
-		if err := rows.Scan(&b, &t); err != nil {
-			rows.Close()
-			return err
+	scanErr := func() error {
+		defer rows.Close()
+		for rows.Next() {
+			var b, t sql.NullString
+			if err := rows.Scan(&b, &t); err != nil {
+				return err
+			}
+			if b.Valid {
+				known[filepath.Clean(s.BlobPath(b.String))] = true
+			}
+			if t.Valid {
+				known[filepath.Clean(s.BlobPath(t.String))] = true
+			}
 		}
-		if b.Valid {
-			known[filepath.Clean(s.BlobPath(b.String))] = true
-		}
-		if t.Valid {
-			known[filepath.Clean(s.BlobPath(t.String))] = true
-		}
+		return rows.Err()
+	}()
+	if scanErr != nil {
+		return scanErr
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	rows.Close()
 	return filepath.WalkDir(s.blobs, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -293,35 +339,41 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`, space, it.Kind, text, filename, it.MimeType, it.Si
 		}
 	}
 
-	rows, err := tx.Query(`SELECT id,size_bytes,blob_rel_path,thumb_rel_path FROM items WHERE space_id=? ORDER BY id ASC`, space)
-	if err != nil {
-		return fail(err)
-	}
-	var all []evicted
 	var count int
 	var sum int64
-	for rows.Next() {
-		var e evicted
-		if err := rows.Scan(&e.id, &e.size, &e.blob, &e.thumb); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes),0) FROM items WHERE space_id=?`, space).Scan(&count, &sum); err != nil {
+		return fail(err)
+	}
+	// 只保留待删行，不把整个空间的条目装进内存。新插入的 id 最大，按旧逻辑也不会被自己淘汰。
+	var gone []evicted
+	if count > s.limits.MaxItems || sum > s.limits.MaxSpaceBytes {
+		rows, err := tx.Query(`SELECT id,size_bytes,blob_rel_path,thumb_rel_path FROM items WHERE space_id=? AND id<>? ORDER BY id ASC`, space, it.ID)
+		if err != nil {
+			return fail(err)
+		}
+		for rows.Next() {
+			if count <= s.limits.MaxItems && sum <= s.limits.MaxSpaceBytes {
+				break
+			}
+			var e evicted
+			if err := rows.Scan(&e.id, &e.size, &e.blob, &e.thumb); err != nil {
+				rows.Close()
+				return fail(err)
+			}
+			gone = append(gone, e)
+			count--
+			sum -= e.size
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return fail(err)
 		}
-		all = append(all, e)
-		count++
-		sum += e.size
-	}
-	rows.Close()
-	var gone []evicted
-	for _, e := range all {
-		if e.id == it.ID || (count <= s.limits.MaxItems && sum <= s.limits.MaxSpaceBytes) {
-			break
+		rows.Close()
+		for _, e := range gone {
+			if _, err := tx.Exec(`DELETE FROM items WHERE id=? AND space_id=?`, e.id, space); err != nil {
+				return fail(err)
+			}
 		}
-		if _, err := tx.Exec(`DELETE FROM items WHERE id=? AND space_id=?`, e.id, space); err != nil {
-			return fail(err)
-		}
-		gone = append(gone, e)
-		count--
-		sum -= e.size
 	}
 	if err := bump(tx, space, now); err != nil {
 		return fail(err)
