@@ -1,7 +1,7 @@
 # shared-clipboard 配置示例。
 # 生产环境请复制到 /etc/shared-clipboard/config.yaml 并设置权限 0600。
 
-# 只监听回环地址，由 Nginx 反代 /clip/ 到这里（不剥前缀）。
+# 只监听回环地址，由 Nginx 反代 /clip/（构建时 BASE_PATH，默认 /clip）到这里（不剥前缀）。
 listen: 127.0.0.1:8080
 
 # 额外受信反代（IP 或 CIDR，回环始终受信）：仅来自这些地址的请求才采信 X-Real-IP。
