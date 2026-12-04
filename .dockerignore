@@ -1,0 +1,11 @@
+.git
+.github
+data
+config.yaml
+shared-clipboard
+web/node_modules
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+*.md
+docker-compose*.yml
+Dockerfile

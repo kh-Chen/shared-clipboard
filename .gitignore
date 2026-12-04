@@ -5,3 +5,5 @@ web/node_modules/
 internal/webui/dist/*
 !internal/webui/dist/.gitkeep
 *.test
+/config.yaml
+/.env

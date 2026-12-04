@@ -4,6 +4,10 @@
 # 只监听回环地址，由 Nginx 反代 /clip/ 到这里（不剥前缀）。
 listen: 127.0.0.1:8080
 
+# 额外受信反代（IP 或 CIDR，回环始终受信）：仅来自这些地址的请求才采信 X-Real-IP。
+# 直接部署不需要；Docker 部署见 deploy/docker/config.docker.example.yaml。
+# trusted_proxies: [172.31.250.0/24]
+
 # 数据目录：meta.db（SQLite）与 blobs/（原文件、缩略图），均为明文存储。
 data_dir: ./data
 

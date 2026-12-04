@@ -29,6 +29,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `用法:
   shared-clipboard serve [-config /etc/shared-clipboard/config.yaml]
   shared-clipboard hash-key [key]     生成白名单摘要（省略 key 时从标准输入读取）
+  shared-clipboard healthcheck [url]  探测 /clip/api/healthz（供容器 HEALTHCHECK 使用）
   shared-clipboard version`)
 	os.Exit(2)
 }
@@ -42,6 +43,8 @@ func main() {
 		serve(os.Args[2:])
 	case "hash-key":
 		hashKey(os.Args[2:])
+	case "healthcheck":
+		healthcheck(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
@@ -68,6 +71,23 @@ func hashKey(args []string) {
 	}
 	sum := sha256.Sum256([]byte(key))
 	fmt.Println("sha256:" + hex.EncodeToString(sum[:]))
+}
+
+func healthcheck(args []string) {
+	url := "http://127.0.0.1:8080" + server.Prefix + "/api/healthz"
+	if len(args) > 0 {
+		url = args[0]
+	}
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(url)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(os.Stderr, "healthz 返回", resp.Status)
+		os.Exit(1)
+	}
 }
 
 func serve(args []string) {
